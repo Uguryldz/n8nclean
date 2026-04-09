@@ -457,9 +457,20 @@ export class FrontendService {
 		Object.assign(this.settings.enterprise, {
 			sharing: this.license.isSharingEnabled(),
 			logStreaming: this.license.isLogStreamingEnabled(),
-			ldap: this.license.isLdapEnabled(),
-			saml: this.license.isSamlEnabled(),
-			oidc: this.licenseState.isOidcLicensed(),
+			// [U_Utils customize] SSO (LDAP/SAML/OIDC) is bootstrapped manually
+			// outside the license-gated `initModules()` flow:
+			//   - LDAP: rewrite controller in cli/src/controllers/ldap.controller.ts
+			//     + service-import bootstrap in cli/src/sso-ldap-bootstrap.ts
+			//   - SAML: bootstrap-only (cli/src/sso-saml-bootstrap.ts) +
+			//     license-free middleware patch in
+			//     cli/src/modules/sso-saml/middleware/saml-enabled-middleware.ts
+			//   - OIDC: rewrite controller in cli/src/controllers/oidc.controller.ts
+			//     + service-init bootstrap in cli/src/sso-oidc-bootstrap.ts
+			// All three FE feature flags are forced on regardless of license
+			// state. See U_Utils/categories/backend.md.
+			ldap: true,
+			saml: true,
+			oidc: true,
 			mfaEnforcement: this.licenseState.isMFAEnforcementLicensed(),
 			provisioning: false, // temporarily disabled until this feature is ready for release
 			advancedExecutionFilters: this.license.isAdvancedExecutionFiltersEnabled(),
@@ -468,8 +479,18 @@ export class FrontendService {
 			// frontend feature flag is forced on regardless of license state.
 			// See U_Utils/categories/backend.md.
 			variables: true,
-			sourceControl: this.license.isSourceControlLicensed(),
-			externalSecrets: this.license.isExternalSecretsEnabled(),
+			// [U_Utils customize] Source Control (Environments) is bootstrapped
+			// manually outside the license-gated `initModules()` flow (see
+			// `packages/cli/src/source-control-bootstrap.ts`), so the FE
+			// feature flag is forced on regardless of license state.
+			// See U_Utils/categories/backend.md.
+			sourceControl: true,
+			// [U_Utils customize] External Secrets is bootstrapped manually
+			// outside the license-gated `initModules()` flow (see
+			// `packages/cli/src/external-secrets-bootstrap.ts`), so the FE
+			// feature flag is forced on regardless of license state.
+			// See U_Utils/categories/backend.md.
+			externalSecrets: true,
 			showNonProdBanner: this.license.isLicensed(LICENSE_FEATURES.SHOW_NON_PROD_BANNER),
 			debugInEditor: this.license.isDebugInEditorLicensed(),
 			binaryDataS3: isS3Available && isS3Selected && isS3Licensed,
@@ -487,25 +508,26 @@ export class FrontendService {
 			dataRedaction: this.licenseState.isDataRedactionLicensed(),
 		});
 
-		if (this.license.isLdapEnabled()) {
-			Object.assign(this.settings.sso.ldap, {
-				loginLabel: this.globalConfig.sso.ldap.loginLabel,
-				loginEnabled: this.globalConfig.sso.ldap.loginEnabled,
-			});
-		}
+		// [U_Utils customize] SSO config blocks are populated unconditionally —
+		// the license-state guards have been removed because LDAP/SAML/OIDC
+		// are bootstrapped manually (see enterprise.{ldap,saml,oidc} above
+		// and `U_Utils/categories/backend.md`). Login label and enabled
+		// toggle are still read from `globalConfig`, so the admin still has
+		// to flip the switch in the settings UI to actually enable login;
+		// only the license precondition is gone.
+		Object.assign(this.settings.sso.ldap, {
+			loginLabel: this.globalConfig.sso.ldap.loginLabel,
+			loginEnabled: this.globalConfig.sso.ldap.loginEnabled,
+		});
 
-		if (this.license.isSamlEnabled()) {
-			Object.assign(this.settings.sso.saml, {
-				loginLabel: getSamlLoginLabel(),
-				loginEnabled: this.globalConfig.sso.saml.loginEnabled,
-			});
-		}
+		Object.assign(this.settings.sso.saml, {
+			loginLabel: getSamlLoginLabel(),
+			loginEnabled: this.globalConfig.sso.saml.loginEnabled,
+		});
 
-		if (this.licenseState.isOidcLicensed()) {
-			Object.assign(this.settings.sso.oidc, {
-				loginEnabled: this.globalConfig.sso.oidc.loginEnabled,
-			});
-		}
+		Object.assign(this.settings.sso.oidc, {
+			loginEnabled: this.globalConfig.sso.oidc.loginEnabled,
+		});
 
 		// [U_Utils customize] Variables quota is removed entirely. -1 is the
 		// upstream sentinel for "unlimited" (see UNLIMITED_LICENSE_QUOTA).

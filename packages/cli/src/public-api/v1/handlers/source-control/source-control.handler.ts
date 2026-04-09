@@ -4,10 +4,12 @@ import { Container } from '@n8n/di';
 import type express from 'express';
 import type { StatusResult } from 'simple-git';
 
-import {
-	getTrackingInformationFromPullResult,
-	isSourceControlLicensed,
-} from '@/modules/source-control.ee/source-control-helper.ee';
+// [U_Utils customize] `isSourceControlLicensed` import removed — Source
+// Control routes through the bootstrap-only license bypass (see
+// `packages/cli/src/source-control-bootstrap.ts` and
+// `U_Utils/categories/backend.md`). The license check below is no longer
+// needed and would unconditionally 401 since we never become licensed.
+import { getTrackingInformationFromPullResult } from '@/modules/source-control.ee/source-control-helper.ee';
 import { SourceControlPreferencesService } from '@/modules/source-control.ee/source-control-preferences.service.ee';
 import { SourceControlService } from '@/modules/source-control.ee/source-control.service.ee';
 import type { ImportResult } from '@/modules/source-control.ee/types/import-result';
@@ -23,11 +25,8 @@ export = {
 			res: express.Response,
 		): Promise<ImportResult | StatusResult | Promise<express.Response>> => {
 			const sourceControlPreferencesService = Container.get(SourceControlPreferencesService);
-			if (!isSourceControlLicensed()) {
-				return res
-					.status(401)
-					.json({ status: 'Error', message: 'Source Control feature is not licensed' });
-			}
+			// [U_Utils customize] Removed `isSourceControlLicensed()` 401 gate.
+			// The connection check below still applies (must be connected to a repo).
 			if (!sourceControlPreferencesService.isSourceControlConnected()) {
 				return res
 					.status(400)

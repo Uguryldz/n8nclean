@@ -257,3 +257,514 @@ Sadece constructor signature değişikliğinden etkilenen iki test dosyası gün
 - **cli lint** (dokunulan dosyalar): ✅ temiz
 
 **Upstream merge notu:** Upstream `role.service.ts` veya `role.controller.ts`'yi değiştirirse, license dışı her değişikliği önce `cli/src/services/role.service.ts`'in patched halini koruyarak (`isRoleLicensed` no-op kalmalı, constructor 4 parametre kalmalı), sonra customize `RoleService`'e yansıt. Yeni bir `@Licensed(...)` decorator eklendiyse onu da `role.controller.ts` üzerinden kaldır.
+
+---
+
+## 2026-04-09 — External Secrets license-bypass bootstrap (rewrite YOK)
+
+**Amaç:** Settings → External Secrets sayfasını fonksiyonel hâle getirmek (vault provider seçilebilsin, connection eklenip test edilebilsin, `$secrets.*` expression'ları workflow'larda çalışsın). **Hiçbir `.ee.` veya license dosyasına müdahale edilmedi.**
+
+**Kritik mimari keşif:** External Secrets'in upstream `init()` metodu **tüm controller'ları lazy-import** ediyor:
+
+```ts
+// packages/cli/src/modules/external-secrets.ee/external-secrets.module.ts
+@BackendModule({ name: 'external-secrets', licenseFlag: 'feat:externalSecrets' })
+export class ExternalSecretsModule implements ModuleInterface {
+    async init() {
+        await import('./external-secrets.controller.ee');
+        await import('./external-secrets-settings.controller.ee');
+        await import('./secrets-providers-types.controller.ee');
+        await import('./secrets-providers-connections.controller.ee');
+        await import('./secrets-providers-completions.controller.ee');
+        await import('./secrets-providers-project.controller.ee');
+
+        const { ExternalSecretsManager } = await import('./external-secrets-manager.ee');
+        const { ExternalSecretsProxy } = await import('n8n-core');
+
+        const externalSecretsManager = Container.get(ExternalSecretsManager);
+        const externalSecretsProxy = Container.get(ExternalSecretsProxy);
+
+        await externalSecretsManager.init();
+        externalSecretsProxy.setManager(externalSecretsManager);
+    }
+}
+```
+
+`module-registry.ts:131` license check fail olunca `init()` ATLANIYOR → controller'lar **hiç import olmuyor** → `@RestController` decorator side-effect'leri çalışmıyor → `/external-secrets/*` route'ları Express'e bağlanmıyor → manager hiç kurulmuyor → proxy boş kalıyor.
+
+**Ek olarak:** External Secrets controller'larında **`@Licensed(...)` decorator'ı YOK**. Sadece `@GlobalScope('externalSecretsProvider:*')` var (RBAC scope, lisans değil). Yani route'lar register olduğu anda (ve user'ın global owner scope'u olduğu anda — ki var) endpoint'ler çalışmaya hazır.
+
+### Yaklaşım: Bootstrap-only (rewrite YOK)
+
+External Secrets'in 35+ dosyalık, 5,621 satırlık `.ee` modülü (7 vault provider adapter dahil — HashiCorp Vault tek başına 614 satır) **olduğu gibi kullanılıyor**. Tek yaptığımız: lisans gate'inin atladığı `init()` metodunun gövdesini başka bir dosyadan, lisans gate'inin dışından çağırmak.
+
+**Hiçbir customize-module rewrite YOK.** Çünkü:
+- Upstream service'lerde license check yok (sadece module-load gate'i var)
+- Vault provider adapter'larını yeniden yazmak haftalık iş + her vault'un SDK'sıyla test gerek
+- Customize'a kopyalamak salt kozmetik olur, sıfır fonksiyonel kazanç
+
+### Yeni dosya
+
+#### `packages/cli/src/external-secrets-bootstrap.ts`
+
+[packages/cli/src/external-secrets-bootstrap.ts](packages/cli/src/external-secrets-bootstrap.ts) — `ExternalSecretsModule.init()`'in birebir kopyası, idempotent guard ile (`bootstrapped` flag).
+
+```ts
+import { Container } from '@n8n/di';
+
+let bootstrapped = false;
+
+export async function bootstrapExternalSecrets(): Promise<void> {
+    if (bootstrapped) return;
+    bootstrapped = true;
+
+    await import('@/modules/external-secrets.ee/external-secrets.controller.ee');
+    await import('@/modules/external-secrets.ee/external-secrets-settings.controller.ee');
+    await import('@/modules/external-secrets.ee/secrets-providers-types.controller.ee');
+    await import('@/modules/external-secrets.ee/secrets-providers-connections.controller.ee');
+    await import('@/modules/external-secrets.ee/secrets-providers-completions.controller.ee');
+    await import('@/modules/external-secrets.ee/secrets-providers-project.controller.ee');
+
+    const { ExternalSecretsManager } = await import(
+        '@/modules/external-secrets.ee/external-secrets-manager.ee'
+    );
+    const { ExternalSecretsProxy } = await import('n8n-core');
+
+    const externalSecretsManager = Container.get(ExternalSecretsManager);
+    const externalSecretsProxy = Container.get(ExternalSecretsProxy);
+
+    await externalSecretsManager.init();
+    externalSecretsProxy.setManager(externalSecretsManager);
+}
+```
+
+**Bu dosya `.ee` dosyalarını modify etmiyor — sadece import + call yapıyor.** Bu, upstream'in zaten kendi yaptığı şey, ve cli'nin başka yerleri (workflow-helpers, source-control export/import, scaling) `.ee` service'lerini import edip kullanıyor — aynı pattern.
+
+### Düzenlenen dosyalar
+
+| Dosya | Satır | Değişiklik | `.ee.`? | `license`? |
+|---|---|---|---|---|
+| [packages/cli/src/commands/start.ts](packages/cli/src/commands/start.ts) | 270 sonrası | `await this.moduleRegistry.initModules(...)` çağrısından hemen sonra `bootstrapExternalSecrets()` çağrısı eklendi. Bu noktada DB hazır, license check yapıldı, init atlandı; bizim bootstrap bu eksiği lazy import ile dolduruyor. | ❌ | ❌ |
+| [packages/cli/src/services/frontend.service.ts](packages/cli/src/services/frontend.service.ts) | 472 | `externalSecrets: this.license.isExternalSecretsEnabled()` → `externalSecrets: true` (variables/roles ile aynı pattern) | ❌ | ❌ |
+
+### Çağrı akışı
+
+```
+n8n start
+   → command-registry.ts:46  loadModules()  ← module dosyaları import edilir, @BackendModule decorator'ı çalışır, class metadata kayıt olur (controllers henüz import edilmedi çünkü lazy)
+   → start.ts:270  initModules()
+        → module-registry.ts:128  forEach module
+            → external-secrets:  licenseFlag: 'feat:externalSecrets', not licensed → init() ATLANIR
+   → start.ts:282  bootstrapExternalSecrets()  ← [U_Utils customize] BURADAN GEÇİYOR
+        → 6 controller import → @RestController decorator side-effects → ControllerRegistryMetadata'ya route'lar kaydedilir
+        → ExternalSecretsManager DI lookup → init() çağrılır → reloadAllProviders → DB'den config oku → vault adapter'ları kur → secret refresh interval başlat
+        → ExternalSecretsProxy.setManager(manager) → workflow execution sırasında $secrets.* expression'ları proxy üzerinden manager'a düşer
+   → server.ts:222  ControllerRegistry.activate(app)  ← burada bizim bootstrap'in kayıt ettiği route'lar Express'e bind olur
+   → server hazır, /external-secrets/* endpoint'leri çalışır
+```
+
+### Frontend etkisi
+
+- Sıfır Vue/store dosyası değişti.
+- [SettingsExternalSecrets.vue:45](packages/frontend/editor-ui/src/features/integrations/externalSecrets.ee/views/SettingsExternalSecrets.vue#L45) zaten `v-if="externalSecretsStore.isEnterpriseExternalSecretsEnabled"` kontrolü yapıyor — `enterprise.externalSecrets = true` döndüğü için artık paywall yerine asıl form (provider listesi + "Add provider" butonu) render oluyor.
+- Sidebar item'ı zaten görünüyordu (RBAC scope check geçiyordu); değişen sadece sayfanın içeriği.
+
+### Dokunulmayan dosyalar
+
+- `packages/cli/src/license.ts` ✋
+- `packages/@n8n/backend-common/src/license-state.ts` ✋
+- `packages/@n8n/backend-common/src/modules/module-registry.ts` ✋ (merkezi module-load gate'i; bu dosya açık ara en kritik license sınırı, kasten dokunulmadı)
+- `packages/cli/src/controller.registry.ts` ✋ (merkezi `@Licensed` middleware factory; kasten dokunulmadı)
+- `packages/cli/src/modules/external-secrets.ee/**/*.ts` ✋ (35+ dosya, 5,621 satır — hiçbiri modify edilmedi, sadece bootstrap'ten import edildiler)
+- `packages/cli/src/modules/external-secrets.ee/external-secrets.module.ts` ✋ (folder-gri, yine de dokunulmadı)
+- `packages/frontend/editor-ui/src/features/integrations/externalSecrets.ee/**/*` ✋
+
+### Customize module rewrite neden YAPILMADI
+
+Önceki task'larda (variables, roles) customize module rewrite'ı şu sebeple yapıyorduk: hedef dosyalar **kendileri** license-state çağırıyordu, biz license-free bir kopyasını yazmak zorundaydık.
+
+External Secrets'te bu doğru değil:
+- Controller'lar license-state çağırmıyor (sadece `@GlobalScope`)
+- Service'ler license-state çağırmıyor (sadece `@Service()` ve domain logic)
+- Manager license-state çağırmıyor (sadece DB'den config okuyor, vault adapter kuruyor)
+- Tek license check **module-level**, ve module decorator'ı `external-secrets.module.ts`'in kendisinde — bunu modify etmeden, modülü dış noktadan init ederek bypass edilebilir
+
+Yani customize'a kopyalamak salt **kod duplikasyonu** olurdu, sıfır gerçek bypass kazancı sağlamazdı. "Gerekirse rewrite" direktifinde **gerekli değildi**.
+
+### Vault provider gereksinimi
+
+Bypass yapıldı ama feature'ı **fiilen kullanmak için** dışarıdan bir vault gerekiyor (bypass'ın çözmediği şey):
+- HashiCorp Vault, AWS Secrets Manager, Azure Key Vault, GCP Secret Manager, 1Password, Infisical
+- Settings → External Secrets → Add provider → vault credential'larını ver → Connect
+- Workflow'da `={{ $secrets.providerName.secretKey }}` şeklinde kullan
+
+Şu anki durumda kullanıcının vault'u yok; bypass sayesinde sadece **kullanıma hazır** durumda — vault kurduğunda bağlayabilir.
+
+### Build & doğrulama
+
+- **cli typecheck**: ✅ temiz (exit 0)
+- **cli lint** (3 dokunulan dosya): ✅ temiz
+
+### Riskler
+
+1. **`bootstrapped` guard**: idempotent ama sadece process içi. Worker process'lerinde de bootstrap çalışması gerekirse `worker.ts` ve `webhook.ts`'e de aynı çağrı eklenmeli. Şu an sadece `start.ts`'te. → İhtiyaç doğarsa eklenir.
+2. **Upstream merge**: `external-secrets.module.ts.init()` upstream'de değişirse (yeni controller eklenir, init sırası değişir), `external-secrets-bootstrap.ts`'i manuel olarak senkronize etmek gerek. Bootstrap dosyasının üst yorumunda bu açıkça belirtilmiş.
+3. **License gate kaldırılırsa**: Eğer ileride bir gün lisans alınırsa, hem upstream `init()` çalışacak hem de bizim bootstrap. `bootstrapped` guard ve `manager.initialized` guard sayesinde double-init olmaz, ama route'lar iki kez bind edilmeye çalışılır → conflict riski var. O senaryoda bootstrap çağrısı `start.ts`'ten kaldırılmalı.
+
+**Upstream merge notu:** `external-secrets.module.ts`'in `init()` body'sine yeni satır eklenirse, bootstrap dosyasını da güncelle. Yeni controller eklenirse, bootstrap'in import listesine de ekle.
+
+---
+
+## 2026-04-09 — Source Control (Environments) license-bypass bootstrap (rewrite YOK)
+
+**Amaç:** Settings → Environments (Source Control) sayfasını fonksiyonel hâle getirmek (git deposu bağlanabilsin, push/pull çalışsın, workflow'lar/credential'lar/folder'lar git üzerinden senkronize edilebilsin). **External Secrets ile birebir aynı pattern, hiçbir `.ee.` veya license dosyasına müdahale yok.**
+
+### Mimari (External Secrets'in aynısı, daha kısa)
+
+[packages/cli/src/modules/source-control.ee/source-control.module.ts](packages/cli/src/modules/source-control.ee/source-control.module.ts) sadece 17 satır:
+
+```ts
+@BackendModule({
+    name: 'source-control',
+    licenseFlag: 'feat:sourceControl',
+    instanceTypes: ['main'],
+})
+export class SourceControlModule implements ModuleInterface {
+    async init() {
+        await import('./source-control.controller.ee');
+
+        const { SourceControlService } = await import('./source-control.service.ee');
+        await Container.get(SourceControlService).start();
+    }
+}
+```
+
+External Secrets'tekinin aynısı: tek controller lazy-import + tek service start çağrısı. Lisanssız olduğunda `init()` atlanır → controller import olmaz → `/source-control/*` route'ları register olmaz → service `start()` çağrılmaz → preferences DB'den okunmaz.
+
+**Ek not — `instanceTypes: ['main']`**: Modül sadece 'main' instance type için işaretlenmiş (worker/webhook için değil). Bizim bootstrap sadece `commands/start.ts`'ten çağrıldığı için (start = main instance command), bu filtreyi implicit olarak respect ediyoruz.
+
+### Yeni dosya
+
+#### `packages/cli/src/source-control-bootstrap.ts`
+
+[packages/cli/src/source-control-bootstrap.ts](packages/cli/src/source-control-bootstrap.ts) — `SourceControlModule.init()`'in birebir kopyası:
+
+```ts
+import { Container } from '@n8n/di';
+
+let bootstrapped = false;
+
+export async function bootstrapSourceControl(): Promise<void> {
+    if (bootstrapped) return;
+    bootstrapped = true;
+
+    await import('@/modules/source-control.ee/source-control.controller.ee');
+
+    const { SourceControlService } = await import(
+        '@/modules/source-control.ee/source-control.service.ee'
+    );
+    await Container.get(SourceControlService).start();
+}
+```
+
+External Secrets bootstrap'ten **daha basit** çünkü Source Control'un init body'si daha kısa.
+
+### Düzenlenen dosyalar
+
+| Dosya | Satır | Değişiklik | `.ee.`? | `license`? |
+|---|---|---|---|---|
+| [packages/cli/src/commands/start.ts](packages/cli/src/commands/start.ts) | External Secrets bootstrap'inden hemen sonra | `bootstrapSourceControl()` çağrısı eklendi | ❌ | ❌ |
+| [packages/cli/src/services/frontend.service.ts](packages/cli/src/services/frontend.service.ts) | 471 | `sourceControl: this.license.isSourceControlLicensed()` → `sourceControl: true` | ❌ | ❌ |
+| [packages/cli/src/public-api/v1/handlers/source-control/source-control.handler.ts](packages/cli/src/public-api/v1/handlers/source-control/source-control.handler.ts) | 9, 26-30 | `isSourceControlLicensed` import'u kaldırıldı, `pull` endpoint'inde 401 fırlatan license check bloğu silindi. Yorum satırı ile niyet açıklandı. Connection check (`isSourceControlConnected`) korundu — repo bağlanmadan pull olmaz, bu hâlâ doğru davranış. | ❌ | ❌ |
+
+### Çağrı akışı
+
+```
+n8n start
+   → command-registry.ts:46  loadModules()  ← module dosyaları import edilir, decorator'lar çalışır, class metadata kayıt olur
+   → start.ts:270  initModules()
+        → external-secrets:  feat:externalSecrets unlicensed → init() atlanır
+        → source-control:    feat:sourceControl unlicensed → init() atlanır
+   → start.ts:282  bootstrapExternalSecrets()  ← External Secrets boot
+   → start.ts:289  bootstrapSourceControl()    ← [U_Utils customize] BURADAN GEÇİYOR
+        → 1 controller import → @RestController side-effect → routes register
+        → SourceControlService DI lookup → start() → preferences DB'den oku, git connection state'i hazırla, repo bağlıysa git client'ı initialize et
+   → server.ts:222  ControllerRegistry.activate(app)  ← /source-control/* route'ları Express'e bind olur
+   → server hazır, hem REST hem Public API endpoint'leri çalışır
+```
+
+### Frontend etkisi
+
+- Sıfır Vue/store dosyası değişti.
+- [SettingsSourceControl.vue:154](packages/frontend/editor-ui/src/features/integrations/sourceControl.ee/views/SettingsSourceControl.vue#L154) zaten `if (!sourceControlStore.isEnterpriseSourceControlEnabled) return;` kontrolü yapıyordu — `enterprise.sourceControl = true` döndüğü için artık erken çıkışa düşmüyor, asıl form (repo URL, SSH key generate, branch seçimi) render oluyor.
+- [SettingsSourceControl.vue:271](packages/frontend/editor-ui/src/features/integrations/sourceControl.ee/views/SettingsSourceControl.vue#L271) `v-if="sourceControlStore.isEnterpriseSourceControlEnabled"` template gate'i de geçiyor → form görünür.
+- Sidebar item'ı zaten görünüyordu (RBAC scope check geçiyordu).
+
+### Public API etkisi
+
+`/api/v1/source-control/pull` endpoint'i artık 401 atmıyor. Hâlâ:
+- API key authentication çalışıyor
+- `sourceControl:pull` scope check'i çalışıyor
+- "repo connected mi" check'i çalışıyor (eğer git deposu bağlı değilse 400 döner — bu doğru davranış)
+
+### Dokunulmayan dosyalar
+
+- `packages/cli/src/license.ts` ✋
+- `packages/@n8n/backend-common/src/license-state.ts` ✋
+- `packages/@n8n/backend-common/src/modules/module-registry.ts` ✋
+- `packages/cli/src/controller.registry.ts` ✋
+- `packages/cli/src/modules/source-control.ee/**/*.ts` ✋ (~5,700 satır, 23+ dosya — hiçbiri modify edilmedi)
+- `packages/cli/src/modules/source-control.ee/source-control.module.ts` ✋
+- `packages/frontend/editor-ui/src/features/integrations/sourceControl.ee/**/*` ✋
+
+### Kullanım için yapılması gerekenler (bypass'tan bağımsız)
+
+Bypass yapıldı, sayfa açıldı. Fiilen kullanmak için (n8n enterprise lisansın olsa da yapacakların):
+1. Settings → Environments
+2. **SSH key generate** butonuna bas — n8n bir public/private key pair üretir, public key'i sana gösterir
+3. Bu public key'i git provider'ına (GitHub/GitLab/Bitbucket) **deploy key** olarak ekle (read+write yetkisiyle)
+4. Repo URL'ini gir (SSH formatında: `git@github.com:user/repo.git`)
+5. Branch seçimini yap (genelde `main` veya `dev`/`staging`/`prod`)
+6. Connect'e bas → n8n repo'ya clone yapar
+7. Bundan sonra workflow'larda değişiklik yapınca "Push" butonuna basıp git'e gönderebilirsin, başka environment'tan "Pull" ile çekebilirsin
+
+### Build & doğrulama
+
+- **cli typecheck**: ✅ exit 0
+- **cli lint** (4 dokunulan dosya): ✅ temiz
+
+### Riskler
+
+1. **Worker process'leri**: Source Control modülü zaten `instanceTypes: ['main']` ile sadece main için işaretli, worker/webhook'ta gerekmiyor. ✅ Sorun yok.
+2. **Multi-main setup**: Eğer multi-main mode varsa, her main instance bootstrap'i çalıştırır. Service singleton DI'da tutulduğu için sorun olmaz, ama her instance kendi state'ini DB'den okur. ✅ Standart davranış.
+3. **Upstream merge**: `source-control.module.ts` sadece 17 satır, init body'si 4 satır — değişme olasılığı düşük. Yine de değişirse bootstrap'i manuel senkronize et.
+4. **`bootstrapped` guard**: idempotent ama process içi. Multi-main olsa bile her instance kendi process'i, sorun yok.
+
+**Upstream merge notu:** `source-control.module.ts`'in `init()` body'sine yeni satır eklenirse, `source-control-bootstrap.ts`'i de güncelle. Şu an tek controller + tek service start çağrısından ibaret, en kolay sürdürülen bootstrap.
+
+---
+
+## 2026-04-09 — SSO (SAML + OIDC + LDAP) license-bypass — three protocols, three patterns
+
+**Amaç:** Settings → SSO ve Settings → LDAP sayfalarını fonksiyonel hâle getirmek. SAML/OIDC/LDAP konfigürasyonu girilebilsin, IdP test edilebilsin, kullanıcılar SSO ile login olabilsin. **Hiçbir `.ee.` veya license dosyasına müdahale yok.**
+
+### Üç farklı protokol, üç farklı gate yapısı
+
+Üç sub-module'ün license gate yerleri farklı olduğu için, her birine farklı çözüm uygulandı:
+
+| Protocol | Module gate | Route gate | Çözüm tipi |
+|---|---|---|---|
+| **SAML** | `licenseFlag: 'feat:saml'` (module-level) | Custom middleware (`samlLicensedMiddleware`) — non-`.ee` dosyada | Bootstrap-only + middleware patch |
+| **OIDC** | `licenseFlag: 'feat:oidc'` (module-level) | `@Licensed('feat:oidc')` decorator (her route'da, `.ee` controller'da) | Rewrite controller (cli) + service-init bootstrap |
+| **LDAP** | `licenseFlag: 'feat:ldap'` (module-level) | `@Licensed('feat:ldap')` decorator (her route'da, `.ee` controller'da) | Rewrite controller (cli) + service-import bootstrap |
+
+### SAML — Bootstrap + middleware patch
+
+Upstream SAML controller (`saml.controller.ee.ts`) **`@Licensed(...)` decorator'ı KULLANMIYOR**. Onun yerine route option'larına `middlewares: [samlLicensedMiddleware]` veriyor. Bu middleware `packages/cli/src/modules/sso-saml/middleware/saml-enabled-middleware.ts`'te tanımlı — bu dosya **strict-clean** (`.ee.` yok, klasör adı `sso-saml` `.ee` değil), modify edilebilir.
+
+#### Düzenlenen dosya: `saml-enabled-middleware.ts`
+
+[packages/cli/src/modules/sso-saml/middleware/saml-enabled-middleware.ts](packages/cli/src/modules/sso-saml/middleware/saml-enabled-middleware.ts) — middleware'lerden license check'i çıkardık:
+
+```ts
+import type { RequestHandler } from 'express';
+import { isSamlCurrentAuthenticationMethod, isSamlLoginEnabled } from '@/sso.ee/sso-helpers';
+
+export const samlLicensedAndEnabledMiddleware: RequestHandler = (_, res, next) => {
+    // [U_Utils customize] Upstream check was
+    // `isSamlLoginEnabled() && isSamlLicensed() && isSamlCurrentAuthenticationMethod()`.
+    // License half removed; enabled-toggle and current-auth-method checks remain.
+    if (isSamlLoginEnabled() && isSamlCurrentAuthenticationMethod()) {
+        next();
+    } else {
+        res.status(403).json({ status: 'error', message: 'SAML login is not enabled' });
+    }
+};
+
+export const samlLicensedMiddleware: RequestHandler = (_, _res, next) => {
+    // [U_Utils customize] No-op. License check removed; routes still have
+    // their `@GlobalScope('saml:manage')` decorator for authorization.
+    next();
+};
+```
+
+`isSamlLicensed` ve `isSamlLicensedAndEnabled` çağrıları gitti. SP-initiated SSO için gereken "enabled toggle" + "current auth method = saml" kontrolleri korundu — admin SAML'i flip etmeden ve aktif auth method olarak seçmeden login akışı çalışmaz (orijinal davranış).
+
+#### Yeni dosya: `sso-saml-bootstrap.ts`
+
+[packages/cli/src/sso-saml-bootstrap.ts](packages/cli/src/sso-saml-bootstrap.ts) — `SamlModule.init()`'in birebir kopyası:
+
+```ts
+import { Container } from '@n8n/di';
+let bootstrapped = false;
+export async function bootstrapSamlSso(): Promise<void> {
+    if (bootstrapped) return;
+    bootstrapped = true;
+    await import('@/modules/sso-saml/saml.controller.ee');
+    const { SamlService } = await import('@/modules/sso-saml/saml.service.ee');
+    await Container.get(SamlService).init();
+}
+```
+
+Upstream SAML controller bootstrap tarafından import edildiği için `@RestController('/sso/saml')` decorator'ı çalışıyor, route'lar bind oluyor, ve middleware'lere bağlı olan endpoint'ler artık license check'i geçiyor (çünkü middleware no-op).
+
+### OIDC — Rewrite controller + service-init bootstrap
+
+OIDC controller'ı (`oidc.controller.ee.ts`) **her route'da `@Licensed('feat:oidc')` decorator'ı kullanıyor**. Bu decorator `controller.registry.ts:createLicenseMiddleware`'i tetikliyor. Middleware patch yok, decorator class metadata'sında. Tek temiz çözüm: rewrite controller.
+
+#### Yeni dosya: `cli/src/controllers/oidc.controller.ts`
+
+[packages/cli/src/controllers/oidc.controller.ts](packages/cli/src/controllers/oidc.controller.ts) — `oidc.controller.ee.ts`'in birebir kopyası, sadece:
+- `@Licensed('feat:oidc')` decorator'ları kaldırıldı (5 yerden)
+- `Licensed` import'u kaldırıldı
+- `OidcService` zaten upstream `.ee` dosyadan import ediliyor (DI lookup, modify değil)
+
+Upstream OIDC controller `OidcModule.init()`'in içinden lazy import ediliyor; module init license fail nedeniyle atlandığı için **upstream controller hiç import olmuyor**, `@RestController` decorator'ı hiç çalışmıyor → `/sso/oidc` route'unu sadece bizim rewrite owner. Çakışma yok.
+
+#### Yeni dosya: `sso-oidc-bootstrap.ts`
+
+[packages/cli/src/sso-oidc-bootstrap.ts](packages/cli/src/sso-oidc-bootstrap.ts) — sadece service init (controller import yok, çünkü rewrite controller cli'nin normal `registerAdditionalControllers` flow'undan import ediliyor):
+
+```ts
+import { Container } from '@n8n/di';
+let bootstrapped = false;
+export async function bootstrapOidcSso(): Promise<void> {
+    if (bootstrapped) return;
+    bootstrapped = true;
+    const { OidcService } = await import('@/modules/sso-oidc/oidc.service.ee');
+    await Container.get(OidcService).init();
+}
+```
+
+### LDAP — Rewrite controller + service-import bootstrap
+
+LDAP controller'ı (`ldap.controller.ee.ts`) **her route'da `@Licensed('feat:ldap')` decorator'ı kullanıyor**. OIDC ile aynı pattern.
+
+#### Yeni dosya: `cli/src/controllers/ldap.controller.ts`
+
+[packages/cli/src/controllers/ldap.controller.ts](packages/cli/src/controllers/ldap.controller.ts) — `ldap.controller.ee.ts`'in birebir kopyası, sadece:
+- `@Licensed('feat:ldap')` decorator'ları kaldırıldı (5 yerden)
+- `Licensed` import'u kaldırıldı
+- `LdapService`, `getLdapSynchronizations`, `LdapConfiguration`, `NON_SENSIBLE_LDAP_CONFIG_PROPERTIES` upstream `.ee`/`.ee` folder'lardan import ediliyor (DI lookup, modify değil)
+
+#### Yeni dosya: `sso-ldap-bootstrap.ts`
+
+[packages/cli/src/sso-ldap-bootstrap.ts](packages/cli/src/sso-ldap-bootstrap.ts) — LDAP module'ünün init body'si zaten sadece import side-effect'iyle ilgili (`@AuthHandler()` class-level decorator'ı tetiklemek için):
+
+```ts
+let bootstrapped = false;
+export async function bootstrapLdapSso(): Promise<void> {
+    if (bootstrapped) return;
+    bootstrapped = true;
+    // Side-effect import: triggers @AuthHandler() decorator which registers
+    // LDAP as a password auth provider in AuthHandlerRegistry.
+    await import('@/modules/ldap.ee/ldap.service.ee');
+}
+```
+
+Method çağrısı yok — upstream module de yapmıyor (sadece import).
+
+### Wire-up değişiklikleri
+
+| Dosya | Değişiklik | `.ee.`? | `license`? |
+|---|---|---|---|
+| [packages/cli/src/server.ts](packages/cli/src/server.ts) | `registerAdditionalControllers`'a `await import('@/controllers/oidc.controller')` ve `await import('@/controllers/ldap.controller')` eklendi (variables.controller pattern'i) | ❌ | ❌ |
+| [packages/cli/src/commands/start.ts](packages/cli/src/commands/start.ts) | initModules sonrası 3 SSO bootstrap çağrısı eklendi: `bootstrapSamlSso()`, `bootstrapOidcSso()`, `bootstrapLdapSso()` | ❌ | ❌ |
+| [packages/cli/src/services/frontend.service.ts](packages/cli/src/services/frontend.service.ts) | `enterprise.{ldap,saml,oidc}` üçü de `true` hardcode edildi. Ayrıca `sso.ldap`, `sso.saml`, `sso.oidc` config blocks license guard'lardan kurtarıldı (koşulsuz `Object.assign`) — login label ve enabled toggle hâlâ globalConfig'ten okunuyor, sadece license precondition kalktı. | ❌ | ❌ |
+| [packages/cli/src/modules/sso-saml/middleware/saml-enabled-middleware.ts](packages/cli/src/modules/sso-saml/middleware/saml-enabled-middleware.ts) | İki middleware'den de license check'i çıkarıldı. Detay yukarıda. | ❌ (file `.ee.` yok, folder `sso-saml` `.ee` değil) | ❌ |
+
+### Frontend etkisi
+
+- Sıfır Vue/store dosyası değişti.
+- [SettingsSso.vue](packages/frontend/editor-ui/src/features/settings/sso/views/SettingsSso.vue) zaten `isEnterpriseSamlEnabled` / `isEnterpriseOidcEnabled` bayraklarına bakıyordu — `enterprise.saml/oidc = true` döndüğü için artık form render oluyor.
+- [SettingsLdapView.vue:89](packages/frontend/editor-ui/src/features/settings/sso/views/SettingsLdapView.vue#L89) `settings.enterprise.ldap` bayrağına bakıyordu — `enterprise.ldap = true` döndüğü için artık form render oluyor.
+- Sidebar item'ları (`settings-sso`, `settings-ldap`) zaten görünüyordu (RBAC scope check'leri geçiyordu).
+
+### Çağrı akışı (üçü için ortak)
+
+```
+n8n start
+   → command-registry.ts:46  loadModules()  ← module dosyaları import edilir, decorator'lar çalışır, classlar metadata'ya kayıt olur
+   → start.ts:270  initModules()
+        → sso-saml:  feat:saml unlicensed → init() ATLANIR (upstream behavior)
+        → sso-oidc:  feat:oidc unlicensed → init() ATLANIR
+        → ldap:      feat:ldap unlicensed → init() ATLANIR
+   → start.ts:282  bootstrapExternalSecrets()
+   → start.ts:289  bootstrapSourceControl()
+   → start.ts:297  bootstrapSamlSso()       ← [U_Utils customize]
+        → SAML controller import → @RestController side-effect → /sso/saml route'lar register
+        → SamlService.init() → DB'den preferences oku, samlify SP instance hazırla
+   → start.ts:300  bootstrapOidcSso()       ← [U_Utils customize]
+        → OidcService.init() → DB'den config oku, openid-client hazırla
+        → (OIDC controller cli registerAdditionalControllers'tan zaten register oldu)
+   → start.ts:303  bootstrapLdapSso()       ← [U_Utils customize]
+        → LdapService import → @AuthHandler() side-effect → AuthHandlerRegistry'e LDAP password provider register
+        → (LDAP controller cli registerAdditionalControllers'tan zaten register oldu)
+   → server.ts:registerAdditionalControllers (önceki call) → OIDC + LDAP rewrite controller'ların @RestController side-effect'leri çalıştı
+   → server.ts:222  ControllerRegistry.activate(app) → tüm route'lar Express'e bind olur
+   → server hazır
+```
+
+### Dokunulmayan dosyalar
+
+- `packages/cli/src/license.ts` ✋
+- `packages/@n8n/backend-common/src/license-state.ts` ✋
+- `packages/@n8n/backend-common/src/modules/module-registry.ts` ✋
+- `packages/cli/src/controller.registry.ts` ✋
+- `packages/cli/src/modules/sso-saml/saml.controller.ee.ts` ✋ (import edildi, modify değil)
+- `packages/cli/src/modules/sso-saml/saml.service.ee.ts` ✋
+- `packages/cli/src/modules/sso-saml/sso-saml.module.ts` ✋
+- `packages/cli/src/modules/sso-oidc/oidc.controller.ee.ts` ✋ (hiç import edilmedi → register olmadı)
+- `packages/cli/src/modules/sso-oidc/oidc.service.ee.ts` ✋ (import edildi, modify değil)
+- `packages/cli/src/modules/sso-oidc/sso-oidc.module.ts` ✋
+- `packages/cli/src/modules/ldap.ee/ldap.controller.ee.ts` ✋ (hiç import edilmedi → register olmadı)
+- `packages/cli/src/modules/ldap.ee/ldap.service.ee.ts` ✋ (import edildi, modify değil)
+- `packages/cli/src/modules/ldap.ee/helpers.ee.ts` ✋ (rewrite controller bunu import ediyor, modify değil)
+- `packages/cli/src/modules/ldap.ee/ldap.module.ts` ✋
+- `packages/cli/src/sso.ee/sso-helpers.ts` ✋ (middleware patch bunu import ediyor, modify değil)
+- `packages/frontend/editor-ui/src/features/settings/sso/**/*` ✋
+
+### Kullanım için yapılması gerekenler (bypass'tan bağımsız)
+
+#### SAML
+1. Settings → SSO → SAML
+2. IdP'den (Okta, Azure AD, Google Workspace, Authentik, Keycloak vs.) **metadata XML** veya **metadata URL** al
+3. n8n SP metadata'sını IdP'ye ekle (entity ID + ACS URL)
+4. Attribute mapping yap (email, firstName, lastName, displayName)
+5. Test connection
+6. Toggle ON
+
+#### OIDC
+1. Settings → SSO → OIDC
+2. IdP'de bir OIDC client kayıt et, **client ID** ve **client secret** al
+3. **Discovery URL**'i gir (`https://your-idp/.well-known/openid-configuration`)
+4. Redirect URI'yi IdP'ye ekle (n8n verecek)
+5. Test connection → callback başarılı dönerse OK
+6. Login enabled toggle
+
+#### LDAP
+1. Settings → LDAP
+2. **LDAP server URL** (`ldap://...` veya `ldaps://...`)
+3. **Bind DN** + **bind password** (LDAP search yapacak service account)
+4. **Base DN** (kullanıcıların altında olduğu OU)
+5. **User filter** (`(uid={{username}})` veya `(sAMAccountName={{username}})`)
+6. Attribute mapping (email, firstName, lastName)
+7. Test connection
+8. Sync schedule
+
+### Build & doğrulama
+
+- **cli typecheck**: ✅ exit 0
+- **cli lint** (9 dokunulan dosya: 3 bootstrap + 2 rewrite controller + 1 middleware + server.ts + start.ts + frontend.service.ts): ✅ temiz
+
+### Riskler
+
+1. **OIDC/LDAP rewrite controller'larının upstream ile sürüklenmesi**: Upstream controller'lara yeni route eklenir veya method imzaları değişirse, bizim rewrite controller'ları manuel senkronize etmek gerek. Marker comment'leri yardımcı olur ama otomatik değil.
+2. **`sso-helpers.ts` import'u**: Middleware patch `@/sso.ee/sso-helpers`'tan `isSamlLoginEnabled` ve `isSamlCurrentAuthenticationMethod` import ediyor. Bu helper'ların kendisi `LicenseState` import ediyor (`isSamlLicensed` için), ama biz onu çağırmıyoruz, dolayısıyla problem değil.
+3. **Multi-main**: Tüm bootstrap'lerde idempotent guard var (`bootstrapped` flag), ama bu process içi. Multi-main mode'da her instance kendi process'i, sorun yok.
+4. **Test'ler**: SSO modülleri için license-davranışını assert eden test'ler (özellikle `sso-helpers.test.ts`, controller test'leri) artık beklediği davranışı görmeyebilir. Çalıştırılırsa kırılan test sayısı belirlenir; muhtemelen `licenseState.isSamlLicensed.mockReturnValue(false)` yapıp 403 bekleyen test'ler kırılır.
+
+**Upstream merge notu:** SAML/OIDC/LDAP controller'larından upstream'de yeni route eklenirse veya method değişirse:
+- SAML: `saml.controller.ee.ts` upstream as-is kullanıldığı için (bootstrap import ediyor) merge çakışması olmaz
+- OIDC: `cli/src/controllers/oidc.controller.ts`'i manuel update etmek gerek (upstream `oidc.controller.ee.ts`'in değişikliğini @Licensed satırlarını eklemeden taşı)
+- LDAP: aynı şekilde `cli/src/controllers/ldap.controller.ts`'i manuel update et

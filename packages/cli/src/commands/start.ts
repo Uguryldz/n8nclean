@@ -269,6 +269,48 @@ export class Start extends BaseCommand<z.infer<typeof flagsSchema>> {
 
 		await this.moduleRegistry.initModules(this.instanceSettings.instanceType);
 
+		// [U_Utils customize] Bootstrap External Secrets outside the
+		// license-gated `initModules()` flow. The upstream module's `init()`
+		// is skipped when `feat:externalSecrets` is unlicensed, which leaves
+		// the controllers unimported and the manager uninitialized. The
+		// bootstrap re-runs the exact body of `ExternalSecretsModule.init()`
+		// from outside the license gate. See
+		// `packages/cli/src/external-secrets-bootstrap.ts` and
+		// `U_Utils/categories/backend.md`.
+		const { bootstrapExternalSecrets } = await import('@/external-secrets-bootstrap');
+		await bootstrapExternalSecrets();
+
+		// [U_Utils customize] Same pattern for Source Control (Environments).
+		// `feat:sourceControl` is unlicensed → upstream `SourceControlModule.init()`
+		// is skipped → /source-control/* routes never bind. The bootstrap
+		// re-runs the exact body of `SourceControlModule.init()` from outside
+		// the license gate. See `packages/cli/src/source-control-bootstrap.ts`.
+		const { bootstrapSourceControl } = await import('@/source-control-bootstrap');
+		await bootstrapSourceControl();
+
+		// [U_Utils customize] SSO bootstraps (SAML, OIDC, LDAP).
+		//
+		// SAML uses bootstrap-only because its controller doesn't carry
+		// `@Licensed(...)` decorators (it uses a custom middleware in a
+		// non-`.ee` file that has been patched in-place).
+		//
+		// OIDC and LDAP use a hybrid: their controllers are reimplemented
+		// in `cli/src/controllers/{oidc,ldap}.controller.ts` (registered via
+		// `server.ts.registerAdditionalControllers`) because the upstream
+		// controllers carry per-route `@Licensed(...)` decorators that
+		// cannot be bypassed without controller rewrite. The bootstrap here
+		// only handles the service init half.
+		//
+		// See `packages/cli/src/sso-{saml,oidc,ldap}-bootstrap.ts`.
+		const { bootstrapSamlSso } = await import('@/sso-saml-bootstrap');
+		await bootstrapSamlSso();
+
+		const { bootstrapOidcSso } = await import('@/sso-oidc-bootstrap');
+		await bootstrapOidcSso();
+
+		const { bootstrapLdapSso } = await import('@/sso-ldap-bootstrap');
+		await bootstrapLdapSso();
+
 		// Initialize auth handler registry after modules are loaded
 		const { AuthHandlerRegistry } = await import('@/auth/auth-handler.registry');
 		await Container.get(AuthHandlerRegistry).init();

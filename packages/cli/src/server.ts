@@ -152,6 +152,35 @@ export class Server extends AbstractServer {
 		} catch (error) {
 			this.logger.warn(`Variables initialization failed: ${(error as Error).message}`);
 		}
+
+		// ----------------------------------------
+		// SSO rewrite controllers (OIDC, LDAP)
+		// ----------------------------------------
+		// [U_Utils customize] OIDC and LDAP route handlers are reimplemented
+		// in `cli/src/controllers/{oidc,ldap}.controller.ts` with the
+		// `@Licensed(...)` decorators stripped. The upstream `.ee` controllers
+		// are only ever imported via their respective module's `init()`,
+		// which is skipped by the license gate, so the upstream classes
+		// never register and our rewrites are the sole owners of `/sso/oidc`
+		// and `/ldap`. See U_Utils/categories/backend.md.
+		//
+		// SAML is NOT in this list because the upstream SAML controller
+		// (`saml.controller.ee.ts`) does NOT use `@Licensed(...)` decorators —
+		// it uses a custom `samlLicensedMiddleware` instead, which has been
+		// patched in-place in its non-`.ee` middleware file. SAML's controller
+		// is therefore re-imported via `sso-saml-bootstrap.ts` and runs
+		// upstream as-is.
+		try {
+			await import('@/controllers/oidc.controller');
+		} catch (error) {
+			this.logger.warn(`OIDC initialization failed: ${(error as Error).message}`);
+		}
+
+		try {
+			await import('@/controllers/ldap.controller');
+		} catch (error) {
+			this.logger.warn(`LDAP initialization failed: ${(error as Error).message}`);
+		}
 	}
 
 	async configure(): Promise<void> {
