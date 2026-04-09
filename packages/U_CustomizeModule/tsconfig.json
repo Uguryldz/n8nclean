@@ -1,0 +1,21 @@
+{
+	"extends": "@n8n/typescript-config/tsconfig.common.json",
+	"compilerOptions": {
+		"rootDir": ".",
+		"types": ["node"],
+		"baseUrl": "src",
+		"tsBuildInfoFile": "dist/typecheck.tsbuildinfo",
+		"experimentalDecorators": true,
+		"emitDecoratorMetadata": true,
+		"strict": false,
+		"useUnknownInCatchVariables": false
+	},
+	"include": ["src/**/*.ts"],
+	"references": [
+		{ "path": "../workflow/tsconfig.build.esm.json" },
+		{ "path": "../@n8n/api-types/tsconfig.build.json" },
+		{ "path": "../@n8n/db/tsconfig.build.json" },
+		{ "path": "../@n8n/di/tsconfig.build.json" },
+		{ "path": "../@n8n/permissions/tsconfig.build.json" }
+	]
+}

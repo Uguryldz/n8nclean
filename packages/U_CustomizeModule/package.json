@@ -1,0 +1,33 @@
+{
+  "name": "@u-customize/module",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Customize module — license-free reimplementations of upstream enterprise files.",
+  "main": "dist/index.js",
+  "module": "src/index.ts",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist/**/*"
+  ],
+  "scripts": {
+    "clean": "rimraf dist .turbo",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "format": "biome format --write .",
+    "format:check": "biome ci .",
+    "lint": "eslint . --quiet",
+    "lint:fix": "eslint . --fix",
+    "watch": "tsc -p tsconfig.build.json --watch"
+  },
+  "dependencies": {
+    "@n8n/api-types": "workspace:*",
+    "@n8n/db": "workspace:*",
+    "@n8n/di": "workspace:*",
+    "@n8n/permissions": "workspace:*",
+    "@n8n/typeorm": "catalog:",
+    "n8n-workflow": "workspace:*"
+  },
+  "devDependencies": {
+    "@n8n/typescript-config": "workspace:*"
+  }
+}
