@@ -1,6 +1,6 @@
-# U_Utils — Nodex Customization Tracker
+# U_Utils —  Customization Tracker
 
-Bu klasör, upstream nodex koduna yaptığımız tüm özelleştirmeleri takip eder.
+Bu klasör, upstream  koduna yaptığımız tüm özelleştirmeleri takip eder.
 Amaç: hangi dosyaya ne yapıldığını kısa ve net biçimde kaydetmek, upstream
 merge'lerinde neyin korunacağını bilmek.
 

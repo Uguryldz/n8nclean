@@ -142,9 +142,13 @@ export class Server extends AbstractServer {
 		// ----------------------------------------
 		// Variables
 		// ----------------------------------------
-
+		// [U_Utils customize] Route /variables through the license-free
+		// rewrite (cli/src/controllers/variables.controller.ts → @u-customize/module
+		// VariablesService). The upstream `.ee` controller is no longer imported
+		// from anywhere, so its `@RestController('/variables')` decorator never
+		// runs and never claims the route. See U_Utils/categories/backend.md.
 		try {
-			await import('@/environments.ee/variables/variables.controller.ee');
+			await import('@/controllers/variables.controller');
 		} catch (error) {
 			this.logger.warn(`Variables initialization failed: ${(error as Error).message}`);
 		}

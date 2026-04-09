@@ -190,7 +190,9 @@ export const setupTestServer = ({
 						break;
 
 					case 'variables':
-						await import('@/environments.ee/variables/variables.controller.ee');
+						// [U_Utils customize] mirrors production: load the
+						// license-free controller, not the upstream `.ee` one.
+						await import('@/controllers/variables.controller');
 						break;
 
 					case 'license':

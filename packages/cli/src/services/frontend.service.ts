@@ -463,7 +463,11 @@ export class FrontendService {
 			mfaEnforcement: this.licenseState.isMFAEnforcementLicensed(),
 			provisioning: false, // temporarily disabled until this feature is ready for release
 			advancedExecutionFilters: this.license.isAdvancedExecutionFiltersEnabled(),
-			variables: this.license.isVariablesEnabled(),
+			// [U_Utils customize] Variables run through the license-free
+			// VariablesController + customize VariablesService rewrite, so the
+			// frontend feature flag is forced on regardless of license state.
+			// See U_Utils/categories/backend.md.
+			variables: true,
 			sourceControl: this.license.isSourceControlLicensed(),
 			externalSecrets: this.license.isExternalSecretsEnabled(),
 			showNonProdBanner: this.license.isLicensed(LICENSE_FEATURES.SHOW_NON_PROD_BANNER),
@@ -499,9 +503,9 @@ export class FrontendService {
 			});
 		}
 
-		if (this.license.isVariablesEnabled()) {
-			this.settings.variables.limit = this.license.getVariablesLimit();
-		}
+		// [U_Utils customize] Variables quota is removed entirely. -1 is the
+		// upstream sentinel for "unlimited" (see UNLIMITED_LICENSE_QUOTA).
+		this.settings.variables.limit = -1;
 
 		if (this.communityPackagesService) {
 			this.settings.missingPackages = this.communityPackagesService.hasMissingPackages;
