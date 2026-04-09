@@ -478,7 +478,11 @@ export class FrontendService {
 
 			workflowDiffs: this.licenseState.isWorkflowDiffsLicensed(),
 			namedVersions: this.license.isLicensed(LICENSE_FEATURES.NAMED_VERSIONS),
-			customRoles: this.licenseState.isCustomRolesLicensed(),
+			// [U_Utils customize] Project Roles surface routes through the
+			// license-free customize RoleService rewrite (see role.controller.ts
+			// + U_Utils/categories/backend.md), so the FE feature flag is
+			// forced on regardless of license state.
+			customRoles: true,
 			personalSpacePolicy: this.licenseState.isPersonalSpacePolicyLicensed(),
 			dataRedaction: this.licenseState.isDataRedactionLicensed(),
 		});

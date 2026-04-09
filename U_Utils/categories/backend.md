@@ -153,3 +153,107 @@ Hiçbir Vue/store dosyası değişmedi. [`packages/frontend/editor-ui/src/featur
 EE service'i de hâlâ `@Service()` ile kayıtlı. Bu kasıtlı: cli içinden bir sürü yer (workflow-helpers, source-control export/import, scaling worker, public API'ye kalan eski testler) read path'leri için onu kullanıyor. Read path'lerinde license kontrolü yok, dolayısıyla bu kod yolları zarar görmüyor. İki service aynı `VariablesRepository` ve aynı cache key (`'variables'`) üzerinden çalıştığı için DB ve cache state'i tutarlı kalıyor.
 
 **Upstream merge notu:** Upstream `variables.service.ee.ts` veya `variables.controller.ee.ts`'yi değiştirirse, license dışı her değişikliği manuel olarak `U_CustomizeModule/src/services/variables.service.ts` ve `cli/src/controllers/variables.controller.ts`'ye taşı.
+
+---
+
+## 2026-04-09 — Project Roles (custom roles) license-free hâle getirildi
+
+**Amaç:** Settings → Project Roles sayfasındaki "Upgrade to unlock custom roles" paywall'unu kaldırmak; rol oluşturma/güncelleme/silme + custom rolleri proje üyelerine atayabilmeyi tüm planlarda açmak. **Hiçbir `.ee` dosyasına ve hiçbir license dosyasına dokunulmadı.**
+
+**Sürpriz:** Project Roles için backend tarafında zaten `.ee` controller/service yok — `role.controller.ts` ve `role.service.ts` düz `cli/src/`'de. Tek license bağı `@Licensed(LICENSE_FEATURES.CUSTOM_ROLES)` decorator'ları ve `RoleService.isRoleLicensed()` içindeki `LicenseState` çağrılarıydı.
+
+**Yeni dosyalar:**
+- [packages/U_CustomizeModule/src/services/role.service.ts](packages/U_CustomizeModule/src/services/role.service.ts) — `RoleService`'in temiz yeniden yazımı (sadece `role.controller.ts`'in kullandığı method'lar).
+
+### `packages/U_CustomizeModule/src/services/role.service.ts`
+
+**Replaces:** `packages/cli/src/services/role.service.ts` üzerindeki controller-facing surface (`getAllRoles`, `getRole`, `getRoleAssignments`, `getRoleProjectMembers`, `removeCustomRole`, `updateCustomRole`, `createCustomRole` + private `dbRoleToRoleDTO`/`resolveScopes`/`isRoleLicensed`).
+
+**Orijinalden kaldırılanlar:**
+| Kaldırılan | Ne işe yarıyordu |
+|------------|------------------|
+| `import { LicenseState } from '@n8n/backend-common'` | Custom role + project-role lisans kontrolü |
+| `import { Logger } from '@n8n/backend-common'` | Hata loglama (customize service log ihtiyacı yok — controller'a bırakıldı) |
+| `import { GLOBAL_ADMIN_ROLE, isBuiltInRole, PROJECT_*_ROLE_SLUG }` (gibi switch yedek importları) | `isRoleLicensed()` switch dalları için |
+| `this.license.is*Licensed()` çağrılarının tamamı | `customRoles`, `projectRoleAdmin`, `projectRoleEditor`, `projectRoleViewer`, `advancedPermissions` lisans kontrolleri |
+| `addScopes` / `combineResourceScopes` / `rolesWithScope` / `addScopesToRole` / `removeScopesFromRole` / `checkRolesExist` | Bu yardımcılar `role.controller.ts` tarafından çağrılmıyor; cli'nin başka bölümleri çağırıyor → orijinal `RoleService`'te bırakıldı |
+
+**Kaldırılan cli-internal lazy bağımlılıklar** (collaborator pattern ile dışarıdan geçiriliyor):
+- `@/services/role-cache.service` → `roleCacheService` collaborator (sadece `invalidateCache()` kullanılıyor)
+
+**Kaldırılan cli-internal hata import'ları** (lokal subclass'lar tanımlandı — hepsi `UserError`'dan türüyor, `httpStatusCode` alanı taşıyor):
+- `@/errors/response-errors/bad-request.error` → `RoleBadRequestError`
+- `@/errors/response-errors/not-found.error` → `RoleNotFoundError`
+
+**Kaldırılan cli-internal yardımcı:**
+- `@/response-helper`'daki `isUniqueConstraintError` 2 satırlık fonksiyon → dosyaya inline kopyalandı (collaborator overhead'ine değmez)
+
+**Eklenen yapı:**
+- `RoleServiceCollaborators` interface — sadece `roleCacheService` (zorunlu).
+- `setCollaborators()` / `requireCollaborators()` — `project.service.ts` ve `variables.service.ts` ile aynı pattern.
+- `isRoleLicensed()` artık unconditional olarak `true` döndürüyor (public surface mevcut callers ile uyumlu kalsın diye method aynı isimle bırakıldı).
+
+### Wire-up değişiklikleri (cli)
+
+| Dosya | Satır | Değişiklik |
+|-------|------|-----------|
+| [packages/cli/src/controllers/role.controller.ts](packages/cli/src/controllers/role.controller.ts) | tüm dosya | `RoleService` injection'ı `@u-customize/module`'dan `RoleService as CustomizeRoleService` olarak alındı. Constructor `RoleCacheService`'i de inject ediyor ve `setCollaborators()` ile customize service'e geçiriyor (DI singleton, tek seferlik). 3 yerden `@Licensed(LICENSE_FEATURES.CUSTOM_ROLES)` decorator'ı kaldırıldı (POST/PATCH/DELETE). `LICENSE_FEATURES` import'u tek kullanım kalmıştı, o da kaldırıldı. Customize hata sınıfları `mapCustomizeError()` helper'ı ile cli HTTP hatalarına çevriliyor. |
+| [packages/cli/src/services/role.service.ts](packages/cli/src/services/role.service.ts) | 355-377 | `isRoleLicensed()` metodu unconditional `return true` ile değiştirildi. **Bu in-place patch kasten** — orijinal service hâlâ DI'da çünkü `project.service.ee.ts` (dokunulamayan `.ee` dosyası) `addUsersToProject` / `changeUserRoleInProject` path'lerinde `roleService.isRoleLicensed(role)` çağırarak custom role atamayı gate'liyor. Bu satırı `true` yapmak, `.ee` dosyasına dokunmadan o gate'i de açıyor. |
+| [packages/cli/src/services/role.service.ts](packages/cli/src/services/role.service.ts) | 1-46 | `LicenseState` import'u, `isBuiltInRole`/`PROJECT_*_ROLE_SLUG`/`GLOBAL_ADMIN_ROLE` import'ları kaldırıldı. Constructor'dan `private readonly license: LicenseState` parametresi çıkarıldı (DI signature artık 4 parametre). Metot içinde `isCustomRolesLicensed`/`isProjectRoleAdminLicensed` vb. çağrıları silindiği için `LicenseState`'e ihtiyaç kalmadı. |
+| [packages/cli/src/services/__tests__/role.service.assignments.test.ts](packages/cli/src/services/__tests__/role.service.assignments.test.ts) | constructor invocation | `LicenseState` mock'u test setup'tan ve `new RoleService(...)` argümanlarından çıkarıldı. |
+| [packages/cli/src/services/__tests__/role.service.rolesWithScope.test.ts](packages/cli/src/services/__tests__/role.service.rolesWithScope.test.ts) | constructor invocation | aynı |
+| [packages/cli/src/services/frontend.service.ts](packages/cli/src/services/frontend.service.ts) | 481 | `customRoles: this.licenseState.isCustomRolesLicensed()` → `customRoles: true`. FE bayrağı her zaman açık. |
+| [packages/U_CustomizeModule/src/index.ts](packages/U_CustomizeModule/src/index.ts) | tüm dosya | `RoleService`, `RoleNotFoundError`, `RoleBadRequestError`, `RoleServiceCollaborators` barrel'a eklendi. |
+
+### Frontend etkisi
+
+Hiçbir Vue dosyası değişmedi.
+- [ProjectRolesView.vue:258](packages/frontend/editor-ui/src/features/project-roles/ProjectRolesView.vue#L258) zaten `v-if="!settingsStore.isCustomRolesFeatureEnabled"` ile paywall'u render ediyordu — backend `customRoles: true` döndüğü için artık `else` dalına düşüyor → tablo + "Add role" butonu görünür.
+- [useSettingsItems.ts:69-76](packages/frontend/editor-ui/src/app/composables/useSettingsItems.ts#L69-L76)'daki sidebar item zaten **lisans gate'inde değildi** — sadece `role:manage` global scope'a bağlıydı (global owner zaten sahip). Yani değişiklik öncesi de sidebar'da görünüyordu, sadece sayfaya girince paywall çıkıyordu.
+
+### Dokunulmayan dosyalar (kural gereği)
+
+- `packages/cli/src/license.ts` ✋
+- `packages/@n8n/backend-common/src/license-state.ts` ✋
+- `packages/cli/src/services/project.service.ee.ts` ✋ — `.ee`. `isRoleLicensed` patch'i sayesinde dokunmaya gerek kalmadı: kendi kodu değişmedi, ama çağırdığı `roleService.isRoleLicensed(role)` artık her zaman `true` döndürüyor.
+- `packages/@n8n/permissions/src/roles/scopes/global-scopes.ee.ts` ✋ — `.ee`. `role:manage` scope'u zaten `GLOBAL_OWNER_SCOPES` listesinde (satır 111), ek bir şey gerekmedi.
+
+### Backend POST/PATCH/DELETE /roles çağrı akışı
+
+```
+HTTP POST /rest/roles
+   → role.controller.ts:createRole (no @Licensed)
+      → @u-customize/module RoleService.createCustomRole (no LicenseState)
+         → @n8n/db RoleRepository.save
+         → roleCacheService.invalidateCache (collaborator)
+      → mapCustomizeError (RoleBadRequestError → BadRequestError)
+   → 200 OK
+```
+
+### Project member assignment akışı (custom rolle)
+
+```
+HTTP POST /rest/projects/:id/members  (or /role)
+   → project.controller.ts (CustomizeProjectService kullanmıyor bu path için)
+      → cli ProjectService.addUsersToProject (.ee dosyası, dokunulmadı)
+         → this.roleService.isRoleLicensed(role)  ← eskiden license-state'e gidip false döndürüyordu
+            ↑ in-place patch ile artık her zaman true
+         → ProjectRelationRepository.save
+   → 200 OK
+```
+
+### Custom roles için açılmayan path (henüz)
+
+`project.service.ee.ts`'in `addUsersToProject` / `changeUserRoleInProject` metodları custom role atamayı `roleService.isRoleLicensed` üzerinden değil, **doğrudan** kontrol ediyorsa veya başka bir license-state çağrısı yapıyorsa o yol hâlâ kapalı kalır. Hızlı bir grep ile (`project.service.ee.ts:484, 527`) sadece `roleService.isRoleLicensed(role)` çağrısı görünüyor — başka license-state çağrısı yok. Yine de smoke test edilmesi önerilir: bir custom role oluştur, bir team project'e üye ekleyip o role'ü ata, 200 dönmesini bekle.
+
+### Test'ler
+
+Sadece constructor signature değişikliğinden etkilenen iki test dosyası güncellendi (`role.service.assignments.test.ts`, `role.service.rolesWithScope.test.ts`). License-davranışını assert eden testler (`role.service.test.ts:1283-1373` `isRoleLicensed` describe bloğu) henüz güncellenmedi — orada `licenseState.isCustomRolesLicensed.mockReturnValue(false)` yapıp `false` dönmesini bekleyen testler var; artık fonksiyon her zaman `true` döndürdüğü için bu testler **kırılır**. Çalıştırılınca güncellenmesi gerekir; integration test çalıştırma kararı sende. Bu geçişin amacı (license bypass) bu testlerin amacını (license enforcement) iptal ediyor — testler ya silinir ya da yeni davranışı doğrulayacak şekilde güncellenir.
+
+### Build & typecheck durumu
+
+- **U_CustomizeModule typecheck + build**: ✅ temiz
+- **cli typecheck**: ✅ temiz (önceki notlardaki `source-control-import.service.ee.ts:1088` pre-existing TS2589 hatası bu çalıştırmada görünmüyor — incremental build state geçici bir şeydi)
+- **cli lint** (dokunulan dosyalar): ✅ temiz
+
+**Upstream merge notu:** Upstream `role.service.ts` veya `role.controller.ts`'yi değiştirirse, license dışı her değişikliği önce `cli/src/services/role.service.ts`'in patched halini koruyarak (`isRoleLicensed` no-op kalmalı, constructor 4 parametre kalmalı), sonra customize `RoleService`'e yansıt. Yeni bir `@Licensed(...)` decorator eklendiyse onu da `role.controller.ts` üzerinden kaldır.

@@ -13,3 +13,10 @@ export {
 	VariableValidationError,
 	type VariablesServiceCollaborators,
 } from './services/variables.service';
+
+export {
+	RoleService,
+	RoleNotFoundError,
+	RoleBadRequestError,
+	type RoleServiceCollaborators,
+} from './services/role.service';

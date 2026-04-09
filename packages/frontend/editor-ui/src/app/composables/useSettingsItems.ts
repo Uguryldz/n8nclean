@@ -11,6 +11,15 @@ import { MIGRATION_REPORT_TARGET_VERSION } from '@n8n/api-types';
 import { usePostHog } from '../stores/posthog.store';
 import { AI_GATEWAY_EXPERIMENT } from '../constants/experiments';
 
+// [U_Utils customize] Hide selected settings sidebar items.
+// Items listed here are filtered out at render time — original definitions
+// (built-in or module-registered) are left untouched so unhiding is a one-line
+// revert. See U_Utils/categories/frontend.md.
+const U_UTILS_HIDDEN_SETTINGS_ITEMS = new Set([
+	'settings-usage-and-plan',
+	'settings-chat-hub',
+]);
+
 export function useSettingsItems() {
 	const router = useRouter();
 	const i18n = useI18n();
@@ -177,7 +186,11 @@ export function useSettingsItems() {
 		return menuItems.concat(moduleItems.filter((item) => !menuItems.some((m) => m.id === item.id)));
 	});
 
-	const visibleSettingsItems = computed(() => settingsItems.value.filter((item) => item.available));
+	const visibleSettingsItems = computed(() =>
+		settingsItems.value.filter(
+			(item) => item.available && !U_UTILS_HIDDEN_SETTINGS_ITEMS.has(item.id),
+		),
+	);
 
 	return { settingsItems: visibleSettingsItems };
 }

@@ -1,6 +1,8 @@
 import type { RoleAssignmentsResponse, RoleProjectMembersResponse } from '@n8n/api-types';
 import { CreateRoleDto, UpdateRoleDto } from '@n8n/api-types';
-import { LicenseState, Logger } from '@n8n/backend-common';
+import { Logger } from '@n8n/backend-common';
+// [U_Utils customize] `LicenseState` import removed — `isRoleLicensed()` is
+// now a no-op that always returns `true`. See U_Utils/categories/backend.md.
 import {
 	CredentialsEntity,
 	SharedCredentials,
@@ -13,7 +15,6 @@ import {
 	Role,
 	Scope as DBScope,
 	ScopeRepository,
-	GLOBAL_ADMIN_ROLE,
 } from '@n8n/db';
 import type { EntityManager } from '@n8n/db';
 import { Service } from '@n8n/di';
@@ -23,15 +24,10 @@ import type {
 	AssignableProjectRole,
 	RoleNamespace,
 } from '@n8n/permissions';
-import {
-	combineScopes,
-	getAuthPrincipalScopes,
-	getRoleScopes,
-	isBuiltInRole,
-	PROJECT_ADMIN_ROLE_SLUG,
-	PROJECT_EDITOR_ROLE_SLUG,
-	PROJECT_VIEWER_ROLE_SLUG,
-} from '@n8n/permissions';
+import { combineScopes, getAuthPrincipalScopes, getRoleScopes } from '@n8n/permissions';
+// [U_Utils customize] `isBuiltInRole`, `PROJECT_*_ROLE_SLUG`, `GLOBAL_ADMIN_ROLE`
+// imports removed — they only fed the deleted license-branching switch in
+// `isRoleLicensed()`.
 import { UnexpectedError, UserError } from 'n8n-workflow';
 
 import { BadRequestError } from '@/errors/response-errors/bad-request.error';
@@ -42,8 +38,9 @@ import { RoleCacheService } from './role-cache.service';
 
 @Service()
 export class RoleService {
+	// [U_Utils customize] `LicenseState` constructor parameter removed alongside
+	// the `isRoleLicensed()` rewrite. DI signature is one shorter.
 	constructor(
-		private readonly license: LicenseState,
 		private readonly roleRepository: RoleRepository,
 		private readonly scopeRepository: ScopeRepository,
 		private readonly roleCacheService: RoleCacheService,
@@ -352,28 +349,20 @@ export class RoleService {
 		return await this.roleCacheService.getRolesWithAllScopes(namespace, scopes, trx);
 	}
 
-	isRoleLicensed(role: AssignableProjectRole) {
-		// TODO: move this info into FrontendSettings
-
-		if (!isBuiltInRole(role)) {
-			// This is a custom role, there for we need to check if
-			// custom roles are licensed
-			return this.license.isCustomRolesLicensed();
-		}
-
-		switch (role) {
-			case PROJECT_ADMIN_ROLE_SLUG:
-				return this.license.isProjectRoleAdminLicensed();
-			case PROJECT_EDITOR_ROLE_SLUG:
-				return this.license.isProjectRoleEditorLicensed();
-			case PROJECT_VIEWER_ROLE_SLUG:
-				return this.license.isProjectRoleViewerLicensed();
-			case GLOBAL_ADMIN_ROLE.slug:
-				return this.license.isAdvancedPermissionsLicensed();
-			default:
-				// TODO: handle custom roles licensing
-				return true;
-		}
+	isRoleLicensed(role: AssignableProjectRole): boolean {
+		// [U_Utils customize] Always return `true` — every role (built-in or
+		// custom) is treated as licensed in this build. This unblocks both:
+		//   1. The legacy `dbRoleToRoleDTO` path on this service, which is
+		//      still wired into DI for older consumers.
+		//   2. project.service.ee.ts (untouched, `.ee` file) — its
+		//      `addUsersToProject` / `changeUserRoleInProject` paths call
+		//      `roleService.isRoleLicensed(role)` to gate role assignment with
+		//      custom roles. Returning `true` here unblocks them transparently
+		//      without modifying any `.ee` file.
+		// Upstream switch (`PROJECT_ADMIN_ROLE_SLUG` etc.) and `LicenseState`
+		// branches removed. See U_Utils/categories/backend.md.
+		void role;
+		return true;
 	}
 
 	async addScopesToRole(roleSlug: Role['slug'], scopeSlugs: string[]): Promise<void> {
